@@ -18,6 +18,9 @@ tracking: **[`aipass-auto-read.user.js`](aipass-auto-read.user.js)**.
 > จนสุด กด "ทำเครื่องหมายว่าอ่านแล้ว" แล้วไปบทเรียนถัดไปอัตโนมัติ **เจอแบบทดสอบเมื่อไหร่จะหยุดและ
 > แจ้งเตือน** ให้คุณทำเอง ไม่ตอบข้อสอบแทน ไม่ข้ามเนื้อหา
 
+<img width="327" height="386" alt="image" src="https://github.com/user-attachments/assets/d6a809c5-52be-4265-adc8-4efb685b6b79" />
+
+
 ---
 
 ## Contents
