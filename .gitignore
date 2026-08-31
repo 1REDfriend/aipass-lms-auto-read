@@ -1,0 +1,15 @@
+# Local agent workspace and project memory - not for publication
+.claude/
+
+# The original request notes: 2.4 MB, mostly a raw DOM dump of one lesson page
+*.txt
+
+# Exported run logs (may contain lesson and enrollment ids)
+aipass-auto-read-*.json
+
+# OS / editor noise
+Thumbs.db
+desktop.ini
+.DS_Store
+.vscode/
+.idea/
