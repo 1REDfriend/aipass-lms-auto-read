@@ -22,6 +22,9 @@ calls: [`aipass-auto-read.user.js`](aipass-auto-read.user.js).
 > `2,4,1,3,...` แล้วให้สคริปต์เลือกตามให้ได้ เลือกเสร็จแล้วหยุดรอ ให้คุณตรวจและกดส่งเอง
 > ไม่คิดคำตอบให้ ไม่กดส่งให้ ไม่ข้ามเนื้อหา
 
+<img width="327" height="386" alt="image" src="https://github.com/user-attachments/assets/d6a809c5-52be-4265-adc8-4efb685b6b79" />
+
+
 ---
 
 ## Contents
