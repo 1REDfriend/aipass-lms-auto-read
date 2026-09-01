@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         AIPASS LMS Auto-Read
 // @namespace    https://de.aipass.net/
-// @version      1.3.0
-// @description  Auto-advance AIPASS LMS lessons: play videos at the fastest accepted rate, scroll PDFs and images to the end, mark as read, then go to the next step. Stops and alerts when a quiz is reached.
+// @version      1.4.0
+// @description  Auto-advance AIPASS LMS lessons: play videos at the fastest accepted rate, scroll PDFs and images to the end, mark as read, then go to the next step. On a quiz it fills in an answer key you supply, then stops without submitting.
 // @author       tongt
 // @match        https://de.aipass.net/*
 // @grant        GM_setValue
@@ -46,6 +46,13 @@
     SCROLL_MAX_TICKS: 400,
     SCROLL_EPS: 4,
 
+    ANSWER_CLICK_JITTER_MIN: 120,
+    ANSWER_CLICK_JITTER_MAX: 350,
+    ANSWER_VERIFY_MS: 1500,
+    ANSWER_RETRIES: 1,
+    ANSWER_FORCE_WINDOW_MS: 10000,
+    QUIZ_SETTLE_POLLS: 2,
+
     MARK_READ_TIMEOUT_MS: 45000,
     NEXT_ENABLE_TIMEOUT_MS: 90000,
     STEP_CHANGE_TIMEOUT_MS: 30000,
@@ -71,6 +78,7 @@
     quizSlot: '#quiz-submit-slot',
     quizSubmit: '#quiz-submit-slot button[data-gtm="exam_content_submit-answer_btn"]',
     radioGroup: '[role="radiogroup"]',
+    radioBtn: 'button[role="radio"]',
     chatClose: 'button[aria-label="Close AI chat"]',
     chatIframe: 'iframe[data-lesson-chat-iframe="true"]',
     contentEnd: 'div[data-lesson-chat-content-end="true"]',
@@ -319,7 +327,17 @@
     '.log div { color: #cbd5e1; }',
     '.log div.warn { color: #fdba74; }',
     '.log div.error { color: #fda4af; }',
-    '.log div .t { color: #64748b; }'
+    '.log div .t { color: #64748b; }',
+    '.sec { border-top: 1px solid #24313f; padding-top: 8px; }',
+    '.sec .hdr { display: flex; align-items: center; gap: 6px; margin-bottom: 6px; }',
+    '.sec .hdr span { flex: 1; font-weight: 700; color: #cbd5e1; }',
+    '.sec .row { margin-top: 6px; }',
+    'textarea { width: 100%; box-sizing: border-box; resize: vertical; height: 46px;',
+    '           background: #0c121a; color: #e8ecf1; border: 1px solid #3a4a5c;',
+    '           border-radius: 6px; padding: 5px 6px; font: inherit; font-size: 11px; }',
+    '.ansmsg { margin-top: 4px; font-size: 11px; color: #94a3b8; word-break: break-word; }',
+    '.ansmsg.ok { color: #86efac; }',
+    '.ansmsg.bad { color: #fda4af; }'
   ].join('\n');
 
   var PANEL_HTML = [
@@ -350,6 +368,18 @@
     '    </select>',
     '    <label class="chk"><input type="checkbox" data-el="mute"> mute video</label>',
     '  </div>',
+    '  <div class="sec">',
+    '    <div class="hdr"><span>Answer key</span>',
+    '      <button class="btn" data-act="capture">Capture</button>',
+    '    </div>',
+    '    <textarea data-el="answers" rows="3" spellcheck="false"',
+    '      placeholder="3,3,2,4,3, ... one option number per question"></textarea>',
+    '    <div class="ansmsg" data-el="ansmsg"></div>',
+    '    <div class="row">',
+    '      <button class="btn primary" data-act="fill">Fill answers</button>',
+    '      <button class="btn" data-act="clearkey">Clear key</button>',
+    '    </div>',
+    '  </div>',
     '  <div class="banner" data-el="tabwarn"></div>',
     '  <div class="banner" data-el="banner"></div>',
     '  <div class="log" data-el="log"></div>',
@@ -365,6 +395,9 @@
     host: null,
     root: null,
     el: {},
+    lastQuestionCount: -1,
+    answersLesson: null,
+    answerSaveTimer: null,
     prefs: { speedCap: 'auto', mute: true, collapsed: false },
 
     mount: function () {
@@ -388,7 +421,8 @@
 
       var self = this;
       this.el.wrap = wrap;
-      ['state', 'kind', 'step', 'note', 'speed', 'mute', 'banner', 'tabwarn', 'log'].forEach(function (name) {
+      ['state', 'kind', 'step', 'note', 'speed', 'mute', 'answers', 'ansmsg',
+        'banner', 'tabwarn', 'log'].forEach(function (name) {
         self.el[name] = wrap.querySelector('[data-el="' + name + '"]');
       });
 
@@ -402,6 +436,19 @@
       this.el.mute.addEventListener('change', function () {
         self.prefs.mute = self.el.mute.checked;
         self.savePrefs();
+      });
+
+      // Debounced so a key is stored only once typing stops, and never stored
+      // half-typed. A parse error leaves whatever was already saved alone.
+      this.el.answers.addEventListener('input', function () {
+        if (self.answerSaveTimer) clearTimeout(self.answerSaveTimer);
+        self.answerSaveTimer = setTimeout(function () {
+          self.answerSaveTimer = null;
+          var parsed = parseAnswerKey(self.answerText());
+          if (!parsed.error && !parsed.list.length) AnswerKey.remove();
+          else if (!parsed.error) AnswerKey.save(parsed.list, null);
+          self.refreshAnswers();
+        }, 400);
       });
 
       wrap.addEventListener('click', function (ev) {
@@ -418,6 +465,7 @@
       this.setKind(Runner.kind);
       this.setStep(Runner.step);
       this.setTabWarning(document.hidden);
+      this.loadAnswers();
     },
 
     unmount: function () {
@@ -448,6 +496,15 @@
         Logger.download();
       } else if (act === 'clear') {
         Logger.clear();
+      } else if (act === 'fill') {
+        panelFill();
+      } else if (act === 'capture') {
+        panelCapture();
+      } else if (act === 'clearkey') {
+        AnswerKey.remove();
+        this.setAnswerText('');
+        this.refreshAnswers();
+        Logger.info('answers_cleared');
       }
     },
 
@@ -499,6 +556,56 @@
       } else {
         this.el.tabwarn.className = 'banner';
       }
+    },
+
+    answerText: function () { return this.el.answers ? this.el.answers.value : ''; },
+
+    setAnswerText: function (text) {
+      if (this.el.answers) this.el.answers.value = text;
+    },
+
+    setAnswerStatus: function (text, tone) {
+      if (!this.el.ansmsg) return;
+      this.el.ansmsg.textContent = text;
+      this.el.ansmsg.className = 'ansmsg' + (tone ? ' ' + tone : '');
+    },
+
+    loadAnswers: function () {
+      this.answersLesson = lessonId();
+      var entry = AnswerKey.forLesson();
+      this.setAnswerText(entry ? formatAnswerKey(entry.key) : '');
+      this.refreshAnswers();
+    },
+
+    // Re-validates the textarea against whatever questions are on the page right now,
+    // so the status line always shows the verdict the Fill button would reach.
+    refreshAnswers: function () {
+      if (!this.el.ansmsg) return;
+      var qs = quizQuestions();
+      this.lastQuestionCount = qs.length;
+      var parsed = parseAnswerKey(this.answerText());
+      if (parsed.error) { this.setAnswerStatus(parsed.error, 'bad'); return; }
+      if (!parsed.list.length) {
+        this.setAnswerStatus(qs.length
+          ? 'No key yet. This page has ' + qs.length + ' questions - paste one, or press Capture.'
+          : 'No key yet. Open a quiz page to use this.', null);
+        return;
+      }
+      if (!qs.length) {
+        this.setAnswerStatus(parsed.list.length + ' answers saved. No quiz on this page.', null);
+        return;
+      }
+      var check = validateAnswerKey(parsed.list, qs);
+      if (!check.ok) { this.setAnswerStatus(check.error, 'bad'); return; }
+      this.setAnswerStatus(parsed.list.length + ' answers, page has ' + qs.length +
+        ' questions. Ready.', 'ok');
+    },
+
+    maybeRefreshAnswers: function () {
+      if (!this.el.ansmsg) return;
+      if (lessonId() !== this.answersLesson) { this.loadAnswers(); return; }
+      if (document.querySelectorAll(SEL.radioGroup).length === this.lastQuestionCount) return;
+      this.refreshAnswers();
     },
 
     renderLog: function (entries) {
@@ -659,10 +766,13 @@
     })();
   }
 
-  function realClick(el, label) {
+  function realClick(el, label, opts) {
     if (!el) return Promise.resolve(false);
+    var o = opts || {};
+    var jMin = (o.jitterMin === undefined) ? CONFIG.CLICK_JITTER_MIN : o.jitterMin;
+    var jMax = (o.jitterMax === undefined) ? CONFIG.CLICK_JITTER_MAX : o.jitterMax;
     try { el.scrollIntoView({ block: 'center' }); } catch (e) { /* ignore */ }
-    return nap(rand(CONFIG.CLICK_JITTER_MIN, CONFIG.CLICK_JITTER_MAX)).then(function () {
+    return nap(rand(jMin, jMax)).then(function () {
       var rect = el.getBoundingClientRect();
       var base = {
         bubbles: true,
@@ -1299,15 +1409,395 @@
   }
 
   // ---------------------------------------------------------------------------
-  // Handler: quiz - never answers, always stops
+  // Answer key - replay a list of option numbers the user supplied onto a quiz.
+  // The script never picks an answer itself and never presses submit.
   // ---------------------------------------------------------------------------
 
+  var QUESTION_NUMBER_RE = /^\s*(\d+)\s*\.\s*$/;
+
+  // Accepts "3,3,2", "3 3 2", newlines, and stray brackets or quotes around the list.
+  function parseAnswerKey(text) {
+    var raw = String(text === null || text === undefined ? '' : text).trim();
+    raw = raw.replace(/^[\s"'`[(]+/, '').replace(/[\s"'`\])]+$/, '');
+    if (!raw) return { list: [], error: null };
+
+    var tokens = raw.split(/[\s,;|]+/);
+    var list = [];
+    for (var i = 0; i < tokens.length; i++) {
+      if (!tokens[i]) continue;
+      if (!/^\d+$/.test(tokens[i])) {
+        return {
+          list: [],
+          error: 'entry #' + (list.length + 1) + ' is "' + tokens[i].slice(0, 12) +
+            '", which is not a number'
+        };
+      }
+      list.push(parseInt(tokens[i], 10));
+    }
+    return { list: list, error: null };
+  }
+
+  function formatAnswerKey(list) {
+    return (list || []).join(',');
+  }
+
+  // The option label is the span that follows the radio button inside its <label>.
+  // The button itself holds an empty indicator span, so take the last non-empty one.
+  function optionText(btn) {
+    var label = btn.parentElement;
+    if (!label) return '';
+    var spans = label.querySelectorAll('span');
+    for (var i = spans.length - 1; i >= 0; i--) {
+      var t = String(spans[i].textContent || '').trim();
+      if (t) return t.slice(0, 80);
+    }
+    return String(label.textContent || '').trim().slice(0, 80);
+  }
+
+  // The site prints the question number in its own span ("12."). Climb from the
+  // radiogroup and stop at the first ancestor whose subtree contains one, so we
+  // report the number the user sees rather than our own array position.
+  function questionNumber(group, fallbackIndex) {
+    var node = group;
+    for (var up = 0; node && up < 4; up++) {
+      var spans = node.querySelectorAll ? node.querySelectorAll('span') : [];
+      for (var i = 0; i < spans.length; i++) {
+        var m = QUESTION_NUMBER_RE.exec(spans[i].textContent || '');
+        if (m) return parseInt(m[1], 10);
+      }
+      node = node.parentElement;
+    }
+    return fallbackIndex + 1;
+  }
+
+  function questionText(group) {
+    var block = group.parentElement;
+    var p = block ? block.querySelector('p') : null;
+    return p ? String(p.textContent || '').trim() : '';
+  }
+
+  function quizQuestions() {
+    var groups = document.querySelectorAll(SEL.radioGroup);
+    var out = [];
+    for (var i = 0; i < groups.length; i++) {
+      var opts = groups[i].querySelectorAll(SEL.radioBtn);
+      var texts = [];
+      for (var j = 0; j < opts.length; j++) texts.push(optionText(opts[j]));
+      out.push({
+        group: groups[i],
+        index: i,
+        number: questionNumber(groups[i], i),
+        text: questionText(groups[i]),
+        options: opts,
+        optionTexts: texts
+      });
+    }
+    return out;
+  }
+
+  // Recorded when a key is captured, so a reshuffled or edited quiz can be spotted
+  // before positional answers are replayed onto the wrong questions.
+  function questionSignature(qs) {
+    var parts = [];
+    for (var i = 0; i < qs.length; i++) {
+      parts.push(normalizeThai(qs[i].text).slice(0, 40) + ':' + qs[i].options.length);
+    }
+    var joined = parts.join('|');
+    var h = 5381;
+    for (var k = 0; k < joined.length; k++) h = ((h * 33) ^ joined.charCodeAt(k)) >>> 0;
+    return qs.length + '-' + h.toString(36);
+  }
+
+  // Strict on purpose: a key that does not fit the page fills nothing at all, because
+  // a partial fill would answer some questions with another question's answer.
+  function validateAnswerKey(list, qs) {
+    if (!qs.length) return { ok: false, error: 'no quiz questions found on this page' };
+    if (!list.length) return { ok: false, error: 'the answer key is empty' };
+
+    if (list.length !== qs.length) {
+      var msg = 'got ' + list.length + ' numbers, this page has ' + qs.length + ' questions';
+      if (list.length > qs.length && list.length % qs.length === 0) {
+        msg += ' - looks like the same list was pasted ' + (list.length / qs.length) +
+          ' times; keep only the first ' + qs.length;
+      }
+      return { ok: false, error: msg };
+    }
+
+    for (var i = 0; i < list.length; i++) {
+      var count = qs[i].options.length;
+      if (!count) {
+        return { ok: false, error: 'question ' + qs[i].number + ' has no options to choose from' };
+      }
+      if (list[i] < 1) {
+        return {
+          ok: false,
+          error: 'answer #' + (i + 1) + ' is ' + list[i] + ' - question ' + qs[i].number +
+            ' has no choice recorded; answers are numbered from 1'
+        };
+      }
+      if (list[i] > count) {
+        return {
+          ok: false,
+          error: 'answer #' + (i + 1) + ' is ' + list[i] + ' but question ' + qs[i].number +
+            ' has only ' + count + ' options'
+        };
+      }
+    }
+    return { ok: true, error: null };
+  }
+
+  function isChecked(btn) {
+    if (!btn) return false;
+    return btn.getAttribute('aria-checked') === 'true' ||
+      btn.getAttribute('data-state') === 'checked';
+  }
+
+  // Reads the current selection back out as a key. Unanswered questions become 0,
+  // which validateAnswerKey then refuses - so a half-finished capture cannot be replayed.
+  function captureAnswers(qs) {
+    var list = [];
+    for (var i = 0; i < qs.length; i++) {
+      var picked = 0;
+      for (var j = 0; j < qs[i].options.length; j++) {
+        if (isChecked(qs[i].options[j])) { picked = j + 1; break; }
+      }
+      list.push(picked);
+    }
+    return list;
+  }
+
+  function applyAnswerKey(list, qs) {
+    var result = { set: 0, skipped: 0, failed: [] };
+    var i = 0;
+
+    function attempt(q, want, btn, tries) {
+      return realClick(btn, 'answer q' + q.number, {
+        jitterMin: CONFIG.ANSWER_CLICK_JITTER_MIN,
+        jitterMax: CONFIG.ANSWER_CLICK_JITTER_MAX
+      }).then(function () {
+        return waitFor(function () { return isChecked(btn); }, CONFIG.ANSWER_VERIFY_MS, 120);
+      }).then(function (ok) {
+        if (ok) {
+          result.set += 1;
+          Logger.info('answer_set', { q: q.number, choice: want, text: q.optionTexts[want - 1] });
+          return;
+        }
+        if (tries < CONFIG.ANSWER_RETRIES) return attempt(q, want, btn, tries + 1);
+        result.failed.push(q.number);
+        Logger.warn('answer_failed', { q: q.number, choice: want });
+      });
+    }
+
+    function step() {
+      Runner.checkAbort();
+      if (i >= list.length) return Promise.resolve(result);
+
+      var q = qs[i];
+      var want = list[i];
+      i += 1;
+
+      var btn = q.options[want - 1];
+      if (!btn) {
+        result.failed.push(q.number);
+        Logger.warn('answer_failed', { q: q.number, choice: want, reason: 'option_missing' });
+        return step();
+      }
+      if (isChecked(btn)) {
+        result.skipped += 1;
+        Logger.info('answer_already_set', { q: q.number, choice: want });
+        return step();
+      }
+      return attempt(q, want, btn, 0).then(step);
+    }
+
+    Logger.info('answers_fill_start', { questions: qs.length });
+    return Promise.resolve().then(step);
+  }
+
+  // Keys are stored per lesson, so coming back to a quiz reloads its own key and a key
+  // can never be applied to a different quiz by accident.
+  var AnswerKey = {
+    all: function () {
+      var m = storeGet('answers', {});
+      return (m && typeof m === 'object') ? m : {};
+    },
+
+    forLesson: function (id) {
+      var e = this.all()[id || lessonId()];
+      return (e && e.key && e.key.length) ? e : null;
+    },
+
+    save: function (list, sig) {
+      var m = this.all();
+      m[lessonId()] = { key: list, sig: sig || null, n: list.length, at: Date.now() };
+      storeSet('answers', m);
+    },
+
+    remove: function () {
+      var m = this.all();
+      delete m[lessonId()];
+      storeSet('answers', m);
+    }
+  };
+
+  // ---------------------------------------------------------------------------
+  // Panel actions for the answer key
+  // ---------------------------------------------------------------------------
+
+  // A fill started from the panel is not part of a run, so Stop has nothing to latch
+  // onto unless we tell it there is work in flight.
+  var ManualFill = { active: false, forceAt: 0 };
+
+  function endManualFill() {
+    ManualFill.active = false;
+    if (!Runner.running) Runner.abortFlag = false;
+  }
+
+  function panelCapture() {
+    var qs = quizQuestions();
+    if (!qs.length) {
+      Panel.setAnswerStatus('No quiz questions on this page.', 'bad');
+      return;
+    }
+    var list = captureAnswers(qs);
+    var blanks = [];
+    for (var i = 0; i < list.length; i++) if (!list[i]) blanks.push(qs[i].number);
+
+    AnswerKey.save(list, questionSignature(qs));
+    Panel.setAnswerText(formatAnswerKey(list));
+    Logger.info('answers_captured', { questions: qs.length, unanswered: blanks.length });
+
+    var msg = 'Captured ' + qs.length + ' answers.';
+    if (blanks.length) {
+      msg += ' Question ' + blanks.join(', ') + ' had nothing selected (saved as 0) - ' +
+        'answer those on the page and capture again.';
+    }
+    Panel.setAnswerStatus(msg, blanks.length ? 'bad' : 'ok');
+  }
+
+  function panelFill() {
+    if (ManualFill.active) {
+      Panel.setAnswerStatus('Already filling - press Stop to interrupt.', 'bad');
+      return;
+    }
+
+    var qs = quizQuestions();
+    if (!qs.length) {
+      Panel.setAnswerStatus('No quiz questions on this page.', 'bad');
+      return;
+    }
+
+    var parsed = parseAnswerKey(Panel.answerText());
+    if (parsed.error) {
+      Panel.setAnswerStatus('Cannot read the key: ' + parsed.error, 'bad');
+      return;
+    }
+    var check = validateAnswerKey(parsed.list, qs);
+    if (!check.ok) {
+      Logger.error('answers_invalid', check.error);
+      Panel.setAnswerStatus('Nothing selected - ' + check.error, 'bad');
+      return;
+    }
+
+    // Only guard the key as it was captured. Edit the textarea and it counts as a
+    // hand-typed key, which carries no signature and is filled without argument.
+    var entry = AnswerKey.forLesson();
+    var sig = questionSignature(qs);
+    var captured = entry && entry.sig && formatAnswerKey(entry.key) === formatAnswerKey(parsed.list);
+    if (captured && entry.sig !== sig) {
+      var now = Date.now();
+      if (now - ManualFill.forceAt > CONFIG.ANSWER_FORCE_WINDOW_MS) {
+        ManualFill.forceAt = now;
+        Logger.warn('answers_signature_mismatch', { saved: entry.sig, now: sig });
+        Panel.setAnswerStatus('The questions changed since this key was captured, so the ' +
+          'numbers may line up with the wrong questions. Press Fill answers again within ' +
+          Math.round(CONFIG.ANSWER_FORCE_WINDOW_MS / 1000) + 's to do it anyway.', 'bad');
+        return;
+      }
+    }
+    ManualFill.forceAt = 0;
+
+    ManualFill.active = true;
+    if (!Runner.running) Runner.abortFlag = false;
+    Panel.setAnswerStatus('Filling ' + qs.length + ' answers...', null);
+
+    applyAnswerKey(parsed.list, qs).then(function (r) {
+      Logger.info('answers_filled', r);
+      Panel.setAnswerStatus(describeFill(r, qs.length), r.failed.length ? 'bad' : 'ok');
+    }).catch(function (err) {
+      if (err && err.name === 'Aborted') {
+        Logger.info('answers_fill_aborted');
+        Panel.setAnswerStatus('Fill stopped.', 'bad');
+        return;
+      }
+      Logger.error('answers_fill_error', String((err && err.message) || err));
+      Panel.setAnswerStatus('Fill failed: ' + ((err && err.message) || err), 'bad');
+    }).then(endManualFill, endManualFill);
+  }
+
+  function describeFill(r, total) {
+    var msg = 'Filled ' + (r.set + r.skipped) + '/' + total + ' answers';
+    if (r.failed.length) msg += ' - question ' + r.failed.join(', ') + ' did not take';
+    return msg + '. Check them, then press the submit button yourself.';
+  }
+
+  // ---------------------------------------------------------------------------
+  // Handler: quiz - fills a saved key if there is one, and never submits
+  // ---------------------------------------------------------------------------
+
+  // The quiz renders its questions in one pass, but not necessarily on the first tick.
+  // Require the count to hold still before reading it, or a key can be measured against
+  // a half-rendered page and rejected for a length mismatch that was never real.
+  function waitQuizStable() {
+    var seen = -1;
+    var stable = 0;
+    return waitFor(function () {
+      var n = document.querySelectorAll(SEL.radioGroup).length;
+      stable = (n > 0 && n === seen) ? stable + 1 : 0;
+      seen = n;
+      return (n > 0 && stable >= CONFIG.QUIZ_SETTLE_POLLS) ? n : null;
+    }, CONFIG.READY_TIMEOUT_MS, 400);
+  }
+
   function handleQuiz() {
-    var questions = document.querySelectorAll(SEL.radioGroup).length;
-    Logger.info('quiz_detected', { questions: questions, hasSubmit: !!document.querySelector(SEL.quizSubmit) });
-    Runner.finish('needs-you',
-      'Quiz reached (' + questions + ' question(s)). Answer and submit it yourself.');
-    return Promise.resolve();
+    return waitQuizStable().then(function () {
+      var qs = quizQuestions();
+      var entry = AnswerKey.forLesson();
+      Logger.info('quiz_detected', {
+        questions: qs.length,
+        hasSubmit: !!document.querySelector(SEL.quizSubmit),
+        hasKey: !!entry
+      });
+
+      if (!entry) {
+        Runner.finish('needs-you', 'Quiz reached (' + qs.length + ' question(s)). No answer ' +
+          'key is saved for this lesson - answer and submit it yourself.');
+        return;
+      }
+
+      var check = validateAnswerKey(entry.key, qs);
+      if (!check.ok) {
+        Logger.error('answers_invalid', check.error);
+        Runner.finish('needs-you', 'Nothing selected - the saved key does not fit this quiz: ' +
+          check.error + '.');
+        return;
+      }
+
+      if (entry.sig && entry.sig !== questionSignature(qs)) {
+        Logger.warn('answers_signature_mismatch', { saved: entry.sig, now: questionSignature(qs) });
+        Runner.finish('needs-you', 'Nothing selected - the questions changed since this key was ' +
+          'captured. Use Fill answers in the panel to override.');
+        return;
+      }
+
+      Panel.setNote('Filling ' + qs.length + ' answers...');
+      return applyAnswerKey(entry.key, qs).then(function (r) {
+        Logger.info('answers_filled', r);
+        var msg = describeFill(r, qs.length);
+        Panel.setAnswerStatus(msg, r.failed.length ? 'bad' : 'ok');
+        Runner.finish('needs-you', msg);
+      });
+    });
   }
 
   // ---------------------------------------------------------------------------
@@ -1378,9 +1868,9 @@
     },
 
     stop: function (reason) {
-      // Only latch the abort when a loop is actually in flight - it is cleared by the
-      // run's own teardown, which never fires if there was nothing running.
-      this.abortFlag = this.running;
+      // Only latch the abort when there is work in flight - it is cleared by the run's
+      // own teardown (or the manual fill's), which never fires if nothing was running.
+      this.abortFlag = this.running || ManualFill.active;
       this.running = false;
       this.disarm();
       detachRateGuard();
@@ -1551,6 +2041,7 @@
       if (lesson) {
         Panel.mount();
         if (!Runner.running) Runner.setKind(classify());
+        Panel.maybeRefreshAnswers();
       }
       return;
     }
@@ -1560,6 +2051,7 @@
       Panel.mount();
       Logger.info('lesson_page_entered', { url: location.href });
       Runner.setKind(classify());
+      Panel.maybeRefreshAnswers();
     } else {
       if (Runner.running) Runner.stop('left_lesson_page');
       Logger.info('lesson_page_left', { url: location.href });
@@ -1600,7 +2092,7 @@
 
   function init() {
     Logger.info('script_loaded', {
-      version: '1.3.0', url: location.href, gm: hasGM, hidden: document.hidden
+      version: '1.4.0', url: location.href, gm: hasGM, hidden: document.hidden
     });
     watchVisibility();
     Runner.startWatchdog();
