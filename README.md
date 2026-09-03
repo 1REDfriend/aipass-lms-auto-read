@@ -1,4 +1,4 @@
-# AIPASS LMS Auto-Read — Violentmonkey / Tampermonkey Userscript
+# THAI AI PASS LMS Auto Violentmonkey / Tampermonkey Userscript
 
 [![Userscript](https://img.shields.io/badge/userscript-v1.4.0-brightgreen)](aipass-auto-read.user.js)
 [![Violentmonkey](https://img.shields.io/badge/Violentmonkey-supported-blue)](https://violentmonkey.github.io/)
@@ -6,7 +6,7 @@
 [![No dependencies](https://img.shields.io/badge/dependencies-none-lightgrey)](aipass-auto-read.user.js)
 [![Vanilla JS](https://img.shields.io/badge/vanilla-JS-yellow)](aipass-auto-read.user.js)
 
-A userscript that clicks through AIPASS LMS lessons for you. It plays each video at the fastest rate
+A userscript that clicks through AI PASS LMS lessons for you. It plays each video at the fastest rate
 the player will actually accept, scrolls PDF viewers and image pages to the bottom, presses *mark as
 read*, and moves on. On a quiz it will tick the options from an answer key you paste in, then stop so
 you can look at what it did.
@@ -433,7 +433,7 @@ Issues and pull requests are welcome. The most useful bug report is an exported 
 
 ---
 
-<sub>**Keywords:** AIPASS userscript · AIPASS LMS auto read · aipass.net automation · Violentmonkey
+<sub>**Keywords:** AI PASS userscript · AI PASS LMS auto read · aipass.net automation · Violentmonkey
 userscript · Tampermonkey userscript · Greasemonkey · LMS automation · e-learning automation ·
 auto next lesson · quiz answer key userscript · video speed userscript · video.js playback rate ·
 PDF auto scroll · auto mark as read · course automation · สคริปต์ AIPASS · ออโต้เรียนออนไลน์ ·
